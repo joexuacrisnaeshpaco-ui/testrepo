@@ -2123,8 +2123,10 @@ let availableDateSet = new Set();
 let activeStock = null;
 let selectedSessionDays = 30;
 let showMA = true;
-let zoomFactor = 1.0;
-let panOffset = 0;
+let viewStart = 0;
+let viewEnd = null;
+let chartMetrics = null;
+let lastMouseX = null;
 let isDragging = false;
 let dragStartX = 0;
 let hoveredIndex = -1;
@@ -2725,14 +2727,18 @@ function syncTimeframeButtons() {
   });
 }
 
-function setTimeframeDays(days) {
-  selectedSessionDays = days || 30;
-  syncTimeframeButtons();
-  zoomFactor = 1.0;
-  panOffset = 0;
+function resetChartView() {
+  viewStart = 0;
+  viewEnd = null;
   hoveredIndex = -1;
   tooltipEl.classList.add("hidden");
   zoomLevelLabel.textContent = "1.0\u00D7";
+}
+
+function setTimeframeDays(days) {
+  selectedSessionDays = days || 30;
+  syncTimeframeButtons();
+  resetChartView();
   refreshDetailMetrics();
   if (chartPanel.classList.contains("active")) {
     drawChart();
@@ -2870,11 +2876,8 @@ function openCompanyStats(symbol, initialTab = "chart") {
 
   closeDatePopover();
   activeStock = stock;
-  zoomFactor = 1.0;
-  panOffset = 0;
-  hoveredIndex = -1;
-  tooltipEl.classList.add("hidden");
-  zoomLevelLabel.textContent = "1.0\u00D7";
+  lastMouseX = null;
+  resetChartView();
   syncTimeframeButtons();
 
   refreshDetailMetrics();
@@ -2927,6 +2930,46 @@ function drawRoundedRect(c, x, y, w, h, r) {
   c.closePath();
 }
 
+function formatAxisDate(isoStr, detailed) {
+  if (!detailed) return isoStr.slice(5);
+  const d = new Date(`${isoStr}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return isoStr.slice(5);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+function getClampedWindow(fullLen) {
+  const maxIdx = Math.max(0, fullLen - 1);
+  if (maxIdx === 0) {
+    viewStart = 0;
+    viewEnd = 0;
+    zoomLevelLabel.textContent = "1.0\u00D7";
+    return { start: 0, end: 0, span: 1, maxIdx: 0, zoom: 1.0 };
+  }
+
+  if (viewEnd === null || viewEnd > maxIdx) {
+    if (viewEnd === null) {
+      viewStart = 0;
+      viewEnd = maxIdx;
+    } else {
+      const prevSpan = Math.min(maxIdx, Math.max(1, viewEnd - viewStart));
+      viewEnd = maxIdx;
+      viewStart = Math.max(0, maxIdx - prevSpan);
+    }
+  }
+
+  const minSpan = Math.min(maxIdx, 1.8);
+  const span = Math.max(minSpan, Math.min(maxIdx, viewEnd - viewStart));
+  const start = Math.max(0, Math.min(maxIdx - span, viewStart));
+  const end = start + span;
+
+  viewStart = start;
+  viewEnd = end;
+
+  const zoom = maxIdx / span;
+  zoomLevelLabel.textContent = `${zoom.toFixed(1)}\u00D7`;
+  return { start, end, span, maxIdx, zoom };
+}
+
 function drawChart() {
   if (!activeStock) return;
   const fullData = getScopedHistory(activeStock);
@@ -2947,6 +2990,7 @@ function drawChart() {
 
   if (!fullData.length) {
     renderedPoints = [];
+    chartMetrics = null;
     chartEmptyEl.textContent = `No historical entries logged for ${activeStock.symbol} in History yet.`;
     chartEmptyEl.classList.remove("hidden");
     ctx.restore();
@@ -2955,15 +2999,12 @@ function drawChart() {
 
   chartEmptyEl.classList.add("hidden");
 
-  const visibleCount = Math.min(fullData.length, Math.max(4, Math.round(fullData.length / zoomFactor)));
-  const maxStart = Math.max(0, fullData.length - visibleCount);
-  panOffset = Math.max(0, Math.min(maxStart, panOffset));
+  const win = getClampedWindow(fullData.length);
+  const firstVisIdx = Math.max(0, Math.floor(win.start));
+  const lastVisIdx = Math.min(win.maxIdx, Math.ceil(win.end));
 
-  const startIdx = maxStart - panOffset;
-  const visibleData = fullData.slice(startIdx, startIdx + visibleCount);
-
-  const maValues = visibleData.map((_, idx) => {
-    const globalIdx = startIdx + idx;
+  // Precompute 5-day moving average across fullData
+  const allMa = fullData.map((_, globalIdx) => {
     const sliceStart = Math.max(0, globalIdx - 4);
     const subset = fullData.slice(sliceStart, globalIdx + 1);
     return subset.reduce((sum, item) => sum + item.close, 0) / subset.length;
@@ -2971,40 +3012,60 @@ function drawChart() {
 
   const padLeft = 18;
   const padRight = 68;
-  const padTop = 16;
+  const padTop = 22;
   const padBottom = 26;
-  const gap = 18;
+  const gap = 22;
   const usableHeight = Math.max(150, height - padTop - padBottom - gap);
   const mainChartHeight = Math.round(usableHeight * 0.72);
   const subTop = padTop + mainChartHeight + gap;
-  const subChartHeight = Math.max(42, usableHeight - mainChartHeight);
+  const subChartHeight = Math.max(46, usableHeight - mainChartHeight);
   const chartWidth = Math.max(100, width - padLeft - padRight);
   const plotRight = padLeft + chartWidth;
+  const plotPadX = 16;
+  const innerPlotWidth = Math.max(40, chartWidth - plotPadX * 2);
 
-  const closes = visibleData.map((d) => d.close);
-  const rawMin = Math.min(...closes);
-  const rawMax = Math.max(...closes);
-  const span = rawMax - rawMin;
-  const pricePad = Math.max(span * 0.16, rawMax * 0.012 || 0.02);
+  chartMetrics = {
+    padLeft,
+    plotPadX,
+    innerPlotWidth,
+    plotRight,
+    padTop,
+    mainChartHeight,
+    subTop,
+    subChartHeight,
+    maxIdx: win.maxIdx,
+  };
+
+  // Scale Y-axis dynamically to points visible in the zoomed window
+  const visibleSlice = fullData.slice(firstVisIdx, lastVisIdx + 1);
+  const visibleMaSlice = showMA ? allMa.slice(firstVisIdx, lastVisIdx + 1) : [];
+  const ySamples = visibleSlice.map((d) => d.close).concat(visibleMaSlice);
+  const rawMin = Math.min(...ySamples);
+  const rawMax = Math.max(...ySamples);
+  const ySpan = rawMax - rawMin;
+  const pricePad = Math.max(ySpan * 0.18, rawMax * 0.01 || 0.02);
   const minP = rawMin - pricePad;
   const maxP = rawMax + pricePad;
   const priceRange = Math.max(1e-6, maxP - minP);
 
-  const plotPadX = 14;
-  const innerPlotWidth = Math.max(40, chartWidth - plotPadX * 2);
-
-  const getX = (idx) => {
-    if (visibleData.length <= 1) return padLeft + chartWidth / 2;
-    return padLeft + plotPadX + (idx / (visibleData.length - 1)) * innerPlotWidth;
+  const getX = (globalIdx) => {
+    if (fullData.length <= 1) return padLeft + chartWidth / 2;
+    return padLeft + plotPadX + ((globalIdx - win.start) / win.span) * innerPlotWidth;
   };
   const getY = (price) => padTop + (1 - (price - minP) / priceRange) * mainChartHeight;
 
+  const pointSpacing = fullData.length <= 1 ? innerPlotWidth : innerPlotWidth / win.span;
+  const isDetailedZoom = win.zoom >= 1.35 || pointSpacing >= 96;
+  const showBarLabels = win.zoom >= 1.55 || pointSpacing >= 108;
+
+  // Horizontal dashed gridlines + right-aligned Y-axis price scale
   ctx.font = "600 10.5px Segoe UI, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
 
-  for (let i = 0; i <= 4; i++) {
-    const ratio = i / 4;
+  const yTicks = isDetailedZoom ? 5 : 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const ratio = i / yTicks;
     const y = padTop + ratio * mainChartHeight;
     const priceVal = maxP - ratio * priceRange;
 
@@ -3022,6 +3083,7 @@ function drawChart() {
     ctx.fillText(`\u20B1${formatPeso(priceVal)}`, plotRight + 8, y);
   }
 
+  // Vertical right axis rule
   ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -3029,10 +3091,11 @@ function drawChart() {
   ctx.lineTo(plotRight, padTop + mainChartHeight);
   ctx.stroke();
 
-  const openPrice = visibleData[0].close;
+  // Period-open horizontal reference baseline
+  const openPrice = visibleSlice[0].close;
   const openY = getY(openPrice);
   ctx.save();
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.24)";
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   ctx.beginPath();
@@ -3041,21 +3104,45 @@ function drawChart() {
   ctx.stroke();
   ctx.restore();
 
-  if (visibleData.length >= 2) {
+  // Clip main plot area so zoomed segments slide smoothly at edges
+  const drawStartIdx = Math.max(0, firstVisIdx - 1);
+  const drawEndIdx = Math.min(win.maxIdx, lastVisIdx + 1);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(padLeft, padTop - 16, chartWidth, mainChartHeight + 20);
+  ctx.clip();
+
+  // Subtle vertical date gridlines when zoomed in enough
+  if (pointSpacing >= 55) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.035)";
+    ctx.lineWidth = 1;
+    for (let idx = firstVisIdx; idx <= lastVisIdx; idx++) {
+      const gx = getX(idx);
+      ctx.beginPath();
+      ctx.moveTo(gx, padTop);
+      ctx.lineTo(gx, padTop + mainChartHeight);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (fullData.length >= 2) {
     const areaGrad = ctx.createLinearGradient(0, padTop, 0, padTop + mainChartHeight);
     areaGrad.addColorStop(0, "rgba(59, 130, 246, 0.28)");
     areaGrad.addColorStop(0.75, "rgba(59, 130, 246, 0.05)");
     areaGrad.addColorStop(1, "rgba(59, 130, 246, 0.0)");
 
     ctx.beginPath();
-    visibleData.forEach((pt, idx) => {
+    for (let idx = drawStartIdx; idx <= drawEndIdx; idx++) {
       const x = getX(idx);
-      const y = getY(pt.close);
-      if (idx === 0) ctx.moveTo(x, y);
+      const y = getY(fullData[idx].close);
+      if (idx === drawStartIdx) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
-    });
-    ctx.lineTo(getX(visibleData.length - 1), padTop + mainChartHeight);
-    ctx.lineTo(getX(0), padTop + mainChartHeight);
+    }
+    ctx.lineTo(getX(drawEndIdx), padTop + mainChartHeight);
+    ctx.lineTo(getX(drawStartIdx), padTop + mainChartHeight);
     ctx.closePath();
     ctx.fillStyle = areaGrad;
     ctx.fill();
@@ -3066,18 +3153,18 @@ function drawChart() {
       ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
-      maValues.forEach((maVal, idx) => {
+      for (let idx = drawStartIdx; idx <= drawEndIdx; idx++) {
         const x = getX(idx);
-        const y = getY(maVal);
-        if (idx === 0) ctx.moveTo(x, y);
+        const y = getY(allMa[idx]);
+        if (idx === drawStartIdx) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
-      });
+      }
       ctx.stroke();
       ctx.restore();
     }
   }
 
-  renderedPoints = [];
+  // Primary blue price line
   ctx.save();
   ctx.beginPath();
   ctx.strokeStyle = "#3b82f6";
@@ -3087,40 +3174,65 @@ function drawChart() {
   ctx.shadowColor = "rgba(59, 130, 246, 0.45)";
   ctx.shadowBlur = 8;
 
-  visibleData.forEach((pt, idx) => {
+  for (let idx = drawStartIdx; idx <= drawEndIdx; idx++) {
     const x = getX(idx);
-    const y = getY(pt.close);
-    renderedPoints.push({ x, y, data: pt, ma: maValues[idx] });
-    if (idx === 0) ctx.moveTo(x, y);
+    const y = getY(fullData[idx].close);
+    if (idx === drawStartIdx) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
-  });
-  if (visibleData.length >= 2) ctx.stroke();
+  }
+  if (fullData.length >= 2) ctx.stroke();
   ctx.restore();
 
-  const showAllDots = visibleData.length <= 45;
-  renderedPoints.forEach((pt, idx) => {
-    const isHovered = idx === hoveredIndex;
-    if (!showAllDots && !isHovered && idx !== visibleData.length - 1) return;
+  // Build renderedPoints for visible points inside the plot bounds
+  renderedPoints = [];
+  for (let idx = firstVisIdx; idx <= lastVisIdx; idx++) {
+    const x = getX(idx);
+    const y = getY(fullData[idx].close);
+    if (x >= padLeft - 4 && x <= plotRight + 4) {
+      renderedPoints.push({ x, y, globalIdx: idx, data: fullData[idx], ma: allMa[idx] });
+    }
+  }
+
+  // Draw dots & inline detailed price labels when zoomed in
+  const showAllDots = renderedPoints.length <= 45;
+  renderedPoints.forEach((pt) => {
+    const isHovered = pt.globalIdx === hoveredIndex;
+    if (!showAllDots && !isHovered && pt.globalIdx !== win.maxIdx) return;
 
     if (isHovered) {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 8.5, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, 9, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(59, 130, 246, 0.25)";
       ctx.fill();
     }
 
     ctx.beginPath();
-    ctx.arc(pt.x, pt.y, isHovered ? 4.5 : visibleData.length === 1 ? 5 : 2.8, 0, Math.PI * 2);
+    ctx.arc(pt.x, pt.y, isHovered ? 4.8 : fullData.length === 1 ? 5 : isDetailedZoom ? 3.5 : 2.8, 0, Math.PI * 2);
     ctx.fillStyle = isHovered ? "#ffffff" : "#60a5fa";
     ctx.fill();
     ctx.lineWidth = isHovered ? 2.2 : 1.4;
     ctx.strokeStyle = isHovered ? "#3b82f6" : "#14161a";
     ctx.stroke();
+
+    // Detailed inline close price labels when zoomed in
+    if (isDetailedZoom && !isHovered && pt.x > padLeft + 24 && pt.x < plotRight - 24) {
+      ctx.save();
+      ctx.font = "600 10px Segoe UI, sans-serif";
+      ctx.fillStyle = "rgba(226, 232, 240, 0.85)";
+      ctx.textAlign = "center";
+      const placeBelow = pt.y < padTop + 20;
+      ctx.textBaseline = placeBelow ? "top" : "bottom";
+      ctx.fillText(`\u20B1${formatPeso(pt.data.close)}`, pt.x, placeBelow ? pt.y + 8 : pt.y - 8);
+      ctx.restore();
+    }
   });
 
-  const lastPt = renderedPoints[renderedPoints.length - 1];
-  if (lastPt) {
-    const pillY = Math.max(padTop + 9, Math.min(padTop + mainChartHeight - 9, lastPt.y));
+  ctx.restore(); // end main plot clip
+
+  // Pinned latest close badge on right Y-axis (shows rightmost visible point or latest close)
+  const rightMostPt = renderedPoints[renderedPoints.length - 1];
+  if (rightMostPt) {
+    const pillY = Math.max(padTop + 9, Math.min(padTop + mainChartHeight - 9, rightMostPt.y));
     const pillW = padRight - 6;
     const pillH = 18;
     ctx.save();
@@ -3131,10 +3243,11 @@ function drawChart() {
     ctx.font = "700 10px Segoe UI, sans-serif";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillText(`\u20B1${formatPeso(lastPt.data.close)}`, plotRight + 8, pillY + 0.5);
+    ctx.fillText(`\u20B1${formatPeso(rightMostPt.data.close)}`, plotRight + 8, pillY + 0.5);
     ctx.restore();
   }
 
+  // Divider between main price chart and % change sub-chart
   ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -3143,7 +3256,7 @@ function drawChart() {
   ctx.stroke();
 
   const subMid = subTop + subChartHeight / 2;
-  const maxAbsChg = Math.max(1.5, ...visibleData.map((d) => Math.abs(d.change)));
+  const maxAbsChg = Math.max(1.5, ...visibleSlice.map((d) => Math.abs(d.change)));
 
   ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
   ctx.lineWidth = 1;
@@ -3158,48 +3271,72 @@ function drawChart() {
   ctx.textBaseline = "middle";
   ctx.fillText("% CHG", plotRight + 8, subMid);
 
-  const barW = Math.min(18, Math.max(4, (chartWidth / Math.max(visibleData.length, 4)) * 0.48));
-  visibleData.forEach((pt, idx) => {
-    const x = getX(idx) - barW / 2;
-    const rawH = (Math.abs(pt.change) / maxAbsChg) * (subChartHeight / 2 - 2);
+  // Clip % CHG sub-chart bars neatly inside [padLeft, plotRight]
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(padLeft, subTop - 10, chartWidth, subChartHeight + 16);
+  ctx.clip();
+
+  const barW = Math.min(26, Math.max(4, pointSpacing * 0.42));
+  const maxBarH = subChartHeight / 2 - (showBarLabels ? 11 : 2);
+  renderedPoints.forEach((pt) => {
+    const x = pt.x - barW / 2;
+    const rawH = (Math.abs(pt.data.change) / maxAbsChg) * Math.max(4, maxBarH);
     const barH = Math.max(2, rawH);
-    const isHovered = idx === hoveredIndex;
-    if (pt.change > 0) {
-      ctx.fillStyle = isHovered ? "#4ade80" : "rgba(34, 197, 94, 0.72)";
-      drawRoundedRect(ctx, x, subMid - barH, barW, barH, 2);
+    const isHovered = pt.globalIdx === hoveredIndex;
+    const c = pt.data.change;
+    if (c > 0) {
+      ctx.fillStyle = isHovered ? "#4ade80" : "rgba(34, 197, 94, 0.75)";
+      drawRoundedRect(ctx, x, subMid - barH, barW, barH, 2.5);
       ctx.fill();
-    } else if (pt.change < 0) {
-      ctx.fillStyle = isHovered ? "#f87171" : "rgba(239, 68, 68, 0.72)";
-      drawRoundedRect(ctx, x, subMid, barW, barH, 2);
+    } else if (c < 0) {
+      ctx.fillStyle = isHovered ? "#f87171" : "rgba(239, 68, 68, 0.75)";
+      drawRoundedRect(ctx, x, subMid, barW, barH, 2.5);
       ctx.fill();
     } else {
-      ctx.fillStyle = isHovered ? "#cbd5e1" : "rgba(148, 163, 184, 0.4)";
+      ctx.fillStyle = isHovered ? "#cbd5e1" : "rgba(148, 163, 184, 0.45)";
       ctx.fillRect(x, subMid - 1, barW, 2);
     }
-  });
 
+    if (showBarLabels && pt.x > padLeft + 20 && pt.x < plotRight - 20) {
+      ctx.save();
+      ctx.font = "600 9px Segoe UI, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillStyle = c > 0 ? "#86efac" : c < 0 ? "#fca5a5" : "#94a3b8";
+      const lbl = `${c > 0 ? "+" : ""}${c.toFixed(1)}%`;
+      if (c >= 0) {
+        ctx.textBaseline = "bottom";
+        ctx.fillText(lbl, pt.x, subMid - barH - 2);
+      } else {
+        ctx.textBaseline = "top";
+        ctx.fillText(lbl, pt.x, subMid + barH + 2);
+      }
+      ctx.restore();
+    }
+  });
+  ctx.restore(); // end sub-chart clip
+
+  // X-Axis Date Labels (readable "Dec 1" format when zoomed or spaced well)
   ctx.fillStyle = "#7c8494";
   ctx.font = "600 10px Segoe UI, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  const labelStep = Math.max(1, Math.ceil(visibleData.length / 6));
-  const lastX = getX(visibleData.length - 1);
+  const detailedDates = pointSpacing >= 66;
+  const minLabelGap = detailedDates ? 56 : 48;
   let prevLabelX = -Infinity;
-  visibleData.forEach((pt, idx) => {
-    const isLast = idx === visibleData.length - 1;
-    if (!isLast && idx % labelStep !== 0) return;
-    const labelX = Math.max(padLeft + 18, Math.min(plotRight - 18, getX(idx)));
-    if (!isLast && Math.abs(lastX - labelX) < 46) return;
-    if (labelX - prevLabelX < 46) return;
-    ctx.fillText(pt.date.slice(5), labelX, subTop + subChartHeight + 6);
-    prevLabelX = labelX;
+  renderedPoints.forEach((pt) => {
+    if (pt.x < padLeft + 14 || pt.x > plotRight - 14) return;
+    if (pt.x - prevLabelX < minLabelGap) return;
+    ctx.fillText(formatAxisDate(pt.data.date, detailedDates), pt.x, subTop + subChartHeight + 6);
+    prevLabelX = pt.x;
   });
 
-  if (maxStart > 0) {
+  // Zoomed pan scrollbar indicator
+  if (win.zoom > 1.01 && win.maxIdx > 0) {
     const trackY = height - 4;
-    const thumbRatio = visibleCount / fullData.length;
+    const thumbRatio = win.span / win.maxIdx;
     const thumbW = Math.max(32, chartWidth * thumbRatio);
-    const posRatio = startIdx / maxStart;
+    const posRatio = win.start / Math.max(1e-6, win.maxIdx - win.span);
     const thumbX = padLeft + posRatio * (chartWidth - thumbW);
 
     ctx.fillStyle = "#1f2430";
@@ -3208,8 +3345,9 @@ function drawChart() {
     ctx.fillRect(thumbX, trackY, thumbW, 3);
   }
 
-  if (hoveredIndex >= 0 && renderedPoints[hoveredIndex]) {
-    const hp = renderedPoints[hoveredIndex];
+  // Hover crosshair + right-axis hover price badge
+  const hp = renderedPoints.find((p) => p.globalIdx === hoveredIndex);
+  if (hp) {
     ctx.save();
     ctx.setLineDash([3, 3]);
     ctx.strokeStyle = "rgba(148, 163, 184, 0.38)";
@@ -3245,55 +3383,35 @@ function drawChart() {
   ctx.restore();
 }
 
-function panChartBy(deltaSteps) {
-  if (!activeStock) return;
-  if (zoomFactor <= 1.0) {
-    zoomFactor = 2.0;
-    zoomLevelLabel.textContent = "2.0\u00D7";
-  }
-  panOffset += deltaSteps;
-  drawChart();
-}
-
-canvas.addEventListener("mousemove", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const mouseX = e.clientX - rect.left;
-
-  if (isDragging) {
-    const deltaX = e.clientX - dragStartX;
-    if (Math.abs(deltaX) > 10) {
-      const step = Math.max(1, Math.round(Math.abs(deltaX) / 14));
-      panOffset += deltaX > 0 ? step : -step;
-      dragStartX = e.clientX;
-      drawChart();
-    }
+function updateHoverAtX(mouseX) {
+  if (!renderedPoints.length) {
+    hoveredIndex = -1;
+    tooltipEl.classList.add("hidden");
     return;
   }
 
-  if (!renderedPoints.length) return;
-
-  let closestIdx = 0;
+  let closestPt = null;
   let minDist = Infinity;
-  renderedPoints.forEach((pt, idx) => {
+  renderedPoints.forEach((pt) => {
     const d = Math.abs(pt.x - mouseX);
     if (d < minDist) {
       minDist = d;
-      closestIdx = idx;
+      closestPt = pt;
     }
   });
 
-  if (minDist < 54) {
-    hoveredIndex = closestIdx;
-    const pt = renderedPoints[closestIdx];
-    const c = pt.data.change;
+  const snapThreshold = Math.max(54, chartMetrics ? (chartMetrics.innerPlotWidth / Math.max(2, renderedPoints.length)) * 0.65 : 54);
+  if (closestPt && minDist < snapThreshold) {
+    hoveredIndex = closestPt.globalIdx;
+    const c = closestPt.data.change;
     const chgColor = c > 0 ? "#4ade80" : c < 0 ? "#f87171" : "#94a3b8";
     const maHtml = showMA
-      ? `<div class="tt-row"><span class="tt-key">5D MA</span><strong style="color:#fbbf24;">\u20B1${formatPeso(pt.ma)}</strong></div>`
+      ? `<div class="tt-row"><span class="tt-key">5D MA</span><strong style="color:#fbbf24;">\u20B1${formatPeso(closestPt.ma)}</strong></div>`
       : "";
 
     tooltipEl.innerHTML = `
-      <div class="tt-date">${escapeHtml(formatShortDate(pt.data.date))}</div>
-      <div class="tt-row"><span class="tt-key">Close</span><strong>\u20B1${formatPeso(pt.data.close)}</strong></div>
+      <div class="tt-date">${escapeHtml(formatShortDate(closestPt.data.date))}</div>
+      <div class="tt-row"><span class="tt-key">Close</span><strong>\u20B1${formatPeso(closestPt.data.close)}</strong></div>
       <div class="tt-row"><span class="tt-key">Change</span><strong style="color:${chgColor};">${c > 0 ? "+" : ""}${c.toFixed(2)}%</strong></div>
       ${maHtml}
     `;
@@ -3302,21 +3420,112 @@ canvas.addEventListener("mousemove", (e) => {
     const wrapRect = canvasWrap.getBoundingClientRect();
     const ttW = tooltipEl.offsetWidth || 152;
     const ttH = tooltipEl.offsetHeight || 76;
-    const preferRight = pt.x + 16 + ttW < wrapRect.width - 74;
-    const rawLeft = preferRight ? pt.x + 16 : pt.x - ttW - 16;
+    const preferRight = closestPt.x + 16 + ttW < wrapRect.width - 74;
+    const rawLeft = preferRight ? closestPt.x + 16 : closestPt.x - ttW - 16;
     const leftPos = Math.max(10, Math.min(wrapRect.width - ttW - 10, rawLeft));
-    const topPos = Math.max(10, Math.min(wrapRect.height - ttH - 10, pt.y - ttH / 2));
+    const topPos = Math.max(10, Math.min(wrapRect.height - ttH - 10, closestPt.y - ttH / 2));
     tooltipEl.style.left = `${leftPos}px`;
     tooltipEl.style.top = `${topPos}px`;
   } else {
     hoveredIndex = -1;
     tooltipEl.classList.add("hidden");
   }
+}
 
+function zoomChartAtRatio(scaleFactor, anchorRatio) {
+  if (!activeStock) return;
+  const fullData = getScopedHistory(activeStock);
+  if (fullData.length < 2) return;
+
+  const win = getClampedWindow(fullData.length);
+  const ratio = Math.max(0, Math.min(1, anchorRatio));
+  const anchorDataIdx = win.start + ratio * win.span;
+  const minSpan = Math.min(win.maxIdx, 1.8);
+  const newSpan = Math.max(minSpan, Math.min(win.maxIdx, win.span * scaleFactor));
+
+  let newStart = anchorDataIdx - ratio * newSpan;
+  let newEnd = newStart + newSpan;
+
+  if (newStart < 0) {
+    newStart = 0;
+    newEnd = Math.min(win.maxIdx, newSpan);
+  }
+  if (newEnd > win.maxIdx) {
+    newEnd = win.maxIdx;
+    newStart = Math.max(0, win.maxIdx - newSpan);
+  }
+
+  viewStart = newStart;
+  viewEnd = newEnd;
+  drawChart();
+  if (lastMouseX !== null) {
+    updateHoverAtX(lastMouseX);
+    drawChart();
+  }
+}
+
+function panChartByFraction(direction) {
+  if (!activeStock) return;
+  const fullData = getScopedHistory(activeStock);
+  if (fullData.length < 2) return;
+
+  let win = getClampedWindow(fullData.length);
+  if (win.zoom <= 1.01) {
+    // Zoom in gently around center first so left/right buttons can pan smoothly
+    zoomChartAtRatio(0.55, 0.5);
+    win = getClampedWindow(fullData.length);
+  }
+  const shift = direction * win.span * 0.25;
+  let newStart = win.start + shift;
+  let newEnd = win.end + shift;
+  if (newStart < 0) {
+    newStart = 0;
+    newEnd = win.span;
+  } else if (newEnd > win.maxIdx) {
+    newEnd = win.maxIdx;
+    newStart = Math.max(0, win.maxIdx - win.span);
+  }
+  viewStart = newStart;
+  viewEnd = newEnd;
+  drawChart();
+}
+
+canvas.addEventListener("mousemove", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mouseX = e.clientX - rect.left;
+  lastMouseX = mouseX;
+
+  if (isDragging && chartMetrics && activeStock) {
+    const fullData = getScopedHistory(activeStock);
+    if (fullData.length >= 2) {
+      const win = getClampedWindow(fullData.length);
+      if (win.zoom > 1.01) {
+        const deltaX = e.clientX - dragStartX;
+        const deltaIdx = -(deltaX / chartMetrics.innerPlotWidth) * win.span;
+        let newStart = win.start + deltaIdx;
+        let newEnd = win.end + deltaIdx;
+        if (newStart < 0) {
+          newStart = 0;
+          newEnd = win.span;
+        } else if (newEnd > win.maxIdx) {
+          newEnd = win.maxIdx;
+          newStart = Math.max(0, win.maxIdx - win.span);
+        }
+        viewStart = newStart;
+        viewEnd = newEnd;
+        dragStartX = e.clientX;
+        drawChart();
+      }
+    }
+    return;
+  }
+
+  updateHoverAtX(mouseX);
   drawChart();
 });
 
 canvas.addEventListener("mouseleave", () => {
+  lastMouseX = null;
   hoveredIndex = -1;
   isDragging = false;
   canvasWrap.classList.remove("dragging");
@@ -3325,13 +3534,13 @@ canvas.addEventListener("mouseleave", () => {
 });
 
 canvas.addEventListener("mousedown", (e) => {
-  isDragging = true;
-  dragStartX = e.clientX;
-  canvasWrap.classList.add("dragging");
-  if (zoomFactor <= 1.0) {
-    zoomFactor = 2.0;
-    zoomLevelLabel.textContent = "2.0\u00D7";
-    drawChart();
+  if (!activeStock) return;
+  const fullData = getScopedHistory(activeStock);
+  const win = getClampedWindow(fullData.length);
+  if (win.zoom > 1.01) {
+    isDragging = true;
+    dragStartX = e.clientX;
+    canvasWrap.classList.add("dragging");
   }
 });
 
@@ -3344,42 +3553,32 @@ canvas.addEventListener(
   "wheel",
   (e) => {
     e.preventDefault();
-    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
-      const delta = e.deltaX !== 0 ? e.deltaX : e.deltaY;
-      panChartBy(delta < 0 ? 2 : -2);
-      return;
+    const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+    if (delta === 0) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    lastMouseX = mouseX;
+
+    let anchorRatio = 0.5;
+    if (chartMetrics && chartMetrics.innerPlotWidth > 0) {
+      anchorRatio = (mouseX - (chartMetrics.padLeft + chartMetrics.plotPadX)) / chartMetrics.innerPlotWidth;
     }
 
-    if (e.deltaY < 0) {
-      zoomFactor = Math.min(4.0, +(zoomFactor + 0.5).toFixed(1));
-    } else {
-      zoomFactor = Math.max(1.0, +(zoomFactor - 0.5).toFixed(1));
-    }
-    zoomLevelLabel.textContent = `${zoomFactor.toFixed(1)}\u00D7`;
-    drawChart();
+    const scaleFactor = delta < 0 ? 1 / 1.24 : 1.24;
+    zoomChartAtRatio(scaleFactor, anchorRatio);
   },
   { passive: false }
 );
 
-if (panLeftBtn) panLeftBtn.addEventListener("click", () => panChartBy(3));
-if (panRightBtn) panRightBtn.addEventListener("click", () => panChartBy(-3));
+if (panLeftBtn) panLeftBtn.addEventListener("click", () => panChartByFraction(-1));
+if (panRightBtn) panRightBtn.addEventListener("click", () => panChartByFraction(1));
 
-zoomInBtn.addEventListener("click", () => {
-  zoomFactor = Math.min(4.0, +(zoomFactor + 0.5).toFixed(1));
-  zoomLevelLabel.textContent = `${zoomFactor.toFixed(1)}\u00D7`;
-  drawChart();
-});
-
-zoomOutBtn.addEventListener("click", () => {
-  zoomFactor = Math.max(1.0, +(zoomFactor - 0.5).toFixed(1));
-  zoomLevelLabel.textContent = `${zoomFactor.toFixed(1)}\u00D7`;
-  drawChart();
-});
+zoomInBtn.addEventListener("click", () => zoomChartAtRatio(1 / 1.35, 0.5));
+zoomOutBtn.addEventListener("click", () => zoomChartAtRatio(1.35, 0.5));
 
 zoomResetBtn.addEventListener("click", () => {
-  zoomFactor = 1.0;
-  panOffset = 0;
-  zoomLevelLabel.textContent = "1.0\u00D7";
+  resetChartView();
   drawChart();
 });
 
